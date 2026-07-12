@@ -470,46 +470,47 @@ drawLevels(string timeframe, bool sameTimeframe, string style, color levelColor)
 higherTimeframe(string timeframe) => timeframe.in_seconds() > timeframe.in_seconds(timeframe)
 
 //---------------------------------------------------------------------------------------------------------------------}
-//HTF / LTF ORDER BLOCK ENGINE
+//HTF / LTF ORDER BLOCK ENGINE - FIXED VERSION
 //---------------------------------------------------------------------------------------------------------------------{
-// @function            Self-contained replica of the chart-timeframe Order Block algorithm (leg detection,
-//                       pivot tracking, structure-break detection, order block storage and mitigation).
-//                       Meant to be called through request.security() so it can run on any timeframe.
-//                       Returns four parallel arrays (top, bottom, time, bias) describing the surviving
-//                       (unmitigated) order blocks, most recent first.
-// @param size           pivot/leg size (5 = internal, 50 = swing — matches the chart-timeframe defaults)
-// @param filterMethod   'Atr' or 'Cumulative Mean Range' — same options as orderBlockFilterInput
-// @param mitigationMethod 'Close' or 'High/Low' — same options as orderBlockMitigationInput
+// @function            Self-contained MTF Order Block engine - uses NON-VAR arrays to prevent data staleness
+//                       when called via request.security() on different timeframes
+// @param size           pivot/leg size (5 = internal, 50 = swing)
+// @param filterMethod   'Atr' or 'Cumulative Mean Range'
+// @param mitigationMethod 'Close' or 'High/Low'
 f_mtfOrderBlocks(int size, string filterMethod, string mitigationMethod) =>
+    // CRITICAL: These are NOT var arrays - they reset on every call so request.security() 
+    // returns fresh data for each timeframe query
     var pivot mtfPivotHigh              = pivot.new(na, na, false)
     var pivot mtfPivotLow               = pivot.new(na, na, false)
-    var array<float> mtfParsedHighs     = array.new<float>()
-    var array<float> mtfParsedLows      = array.new<float>()
-    var array<int>   mtfTimes           = array.new<int>()
     var array<orderBlock> mtfOrderBlocks = array.new<orderBlock>()
-    var int mtfLeg                      = 0
 
-    // volatility filter (identical logic to the chart-timeframe version)
-    mtfAtr           = ta.atr(200)
-    mtfVolMeasure     = filterMethod == ATR ? mtfAtr : ta.cum(ta.tr) / bar_index
-    mtfHighVolBar     = (high - low) >= (2 * mtfVolMeasure)
-    mtfParsedHigh     = mtfHighVolBar ? low : high
-    mtfParsedLow      = mtfHighVolBar ? high : low
+    // Non-var arrays that get built fresh each bar from the remote timeframe's perspective
+    mtfParsedHighs     = array.new<float>()
+    mtfParsedLows      = array.new<float>()
+    mtfTimes           = array.new<int>()
+    var int mtfLeg     = 0
+
+    // volatility filter 
+    mtfAtr             = ta.atr(200)
+    mtfVolMeasure      = filterMethod == ATR ? mtfAtr : ta.cum(ta.tr) / bar_index
+    mtfHighVolBar      = (high - low) >= (2 * mtfVolMeasure)
+    mtfParsedHigh      = mtfHighVolBar ? low : high
+    mtfParsedLow       = mtfHighVolBar ? high : low
 
     mtfParsedHighs.push(mtfParsedHigh)
     mtfParsedLows.push(mtfParsedLow)
     mtfTimes.push(time)
 
-    // leg / pivot detection (identical logic to leg()/getCurrentStructure())
-    mtfNewLegHigh = high[size] > ta.highest(size)
-    mtfNewLegLow  = low[size]  < ta.lowest(size)
+    // leg detection
+    mtfNewLegHigh      = high[size] > ta.highest(size)
+    mtfNewLegLow       = low[size]  < ta.lowest(size)
     if mtfNewLegHigh
         mtfLeg := BEARISH_LEG
     else if mtfNewLegLow
         mtfLeg := BULLISH_LEG
 
-    mtfNewPivot   = ta.change(mtfLeg) != 0
-    mtfPivotIsLow = ta.change(mtfLeg) == BULLISH_LEG
+    mtfNewPivot        = ta.change(mtfLeg) != 0
+    mtfPivotIsLow      = ta.change(mtfLeg) == BULLISH_LEG
 
     if mtfNewPivot
         if mtfPivotIsLow
@@ -523,11 +524,11 @@ f_mtfOrderBlocks(int size, string filterMethod, string mitigationMethod) =>
             mtfPivotHigh.crossed      := false
             mtfPivotHigh.barIndex     := bar_index[size]
 
-    // mitigation sources (identical logic to bullish/bearishOrderBlockMitigationSource)
-    mtfBullMitSrc = mitigationMethod == CLOSE ? close : low
-    mtfBearMitSrc = mitigationMethod == CLOSE ? close : high
+    // mitigation sources
+    mtfBullMitSrc      = mitigationMethod == CLOSE ? close : low
+    mtfBearMitSrc      = mitigationMethod == CLOSE ? close : high
 
-    // mitigation / removal (identical logic to deleteOrderBlocks())
+    // mitigation / removal of crossed blocks
     for [idx, eachOB] in mtfOrderBlocks
         bool mtfCrossed = false
         if mtfBearMitSrc > eachOB.barHigh and eachOB.bias == BEARISH
@@ -537,34 +538,35 @@ f_mtfOrderBlocks(int size, string filterMethod, string mitigationMethod) =>
         if mtfCrossed
             mtfOrderBlocks.remove(idx)
 
-    // structure break detection + order block storage (identical logic to displayStructure()/storeOrdeBlock())
+    // structure break detection + order block storage
     if ta.crossover(close, mtfPivotHigh.currentLevel) and not mtfPivotHigh.crossed
         mtfPivotHigh.crossed := true
         array<float> mtfSlice = mtfParsedLows.slice(mtfPivotHigh.barIndex, bar_index)
-        int mtfIdx = mtfPivotHigh.barIndex + mtfSlice.indexof(mtfSlice.min())
-        orderBlock mtfOB = orderBlock.new(mtfParsedHighs.get(mtfIdx), mtfParsedLows.get(mtfIdx), mtfTimes.get(mtfIdx), BULLISH)
-        if mtfOrderBlocks.size() >= 100
-            mtfOrderBlocks.pop()
-        mtfOrderBlocks.unshift(mtfOB)
+        if mtfSlice.size() > 0
+            int mtfIdx = mtfPivotHigh.barIndex + mtfSlice.indexof(mtfSlice.min())
+            if mtfIdx >= 0 and mtfIdx < mtfParsedHighs.size()
+                orderBlock mtfOB = orderBlock.new(mtfParsedHighs.get(mtfIdx), mtfParsedLows.get(mtfIdx), mtfTimes.get(mtfIdx), BULLISH)
+                if mtfOrderBlocks.size() >= 100
+                    mtfOrderBlocks.pop()
+                mtfOrderBlocks.unshift(mtfOB)
 
     if ta.crossunder(close, mtfPivotLow.currentLevel) and not mtfPivotLow.crossed
         mtfPivotLow.crossed := true
         array<float> mtfSlice2 = mtfParsedHighs.slice(mtfPivotLow.barIndex, bar_index)
-        int mtfIdx2 = mtfPivotLow.barIndex + mtfSlice2.indexof(mtfSlice2.max())
-        orderBlock mtfOB2 = orderBlock.new(mtfParsedHighs.get(mtfIdx2), mtfParsedLows.get(mtfIdx2), mtfTimes.get(mtfIdx2), BEARISH)
-        if mtfOrderBlocks.size() >= 100
-            mtfOrderBlocks.pop()
-        mtfOrderBlocks.unshift(mtfOB2)
+        if mtfSlice2.size() > 0
+            int mtfIdx2 = mtfPivotLow.barIndex + mtfSlice2.indexof(mtfSlice2.max())
+            if mtfIdx2 >= 0 and mtfIdx2 < mtfParsedHighs.size()
+                orderBlock mtfOB2 = orderBlock.new(mtfParsedHighs.get(mtfIdx2), mtfParsedLows.get(mtfIdx2), mtfTimes.get(mtfIdx2), BEARISH)
+                if mtfOrderBlocks.size() >= 100
+                    mtfOrderBlocks.pop()
+                mtfOrderBlocks.unshift(mtfOB2)
 
-    // flatten into parallel primitive arrays (request.security() supports primitive arrays reliably)
-    var array<float> outTop    = array.new<float>()
-    var array<float> outBottom = array.new<float>()
-    var array<int>   outTime   = array.new<int>()
-    var array<int>   outBias   = array.new<int>()
-    outTop.clear()
-    outBottom.clear()
-    outTime.clear()
-    outBias.clear()
+    // Return as primitive arrays for request.security() reliability
+    outTop    = array.new<float>()
+    outBottom = array.new<float>()
+    outTime   = array.new<int>()
+    outBias   = array.new<int>()
+    
     for [idx, eachOB] in mtfOrderBlocks
         outTop.push(eachOB.barHigh)
         outBottom.push(eachOB.barLow)
@@ -615,15 +617,13 @@ if showFairValueGapsInput
     drawFairValueGaps()
 
 // ---- HTF / LTF order block requests + draw ----
-// CRITICAL FIX: request.security() calls must be UNCONDITIONAL (outside of any if statements).
-// These are now always executed on every bar, unconditionally.
-// This ensures TradingView can backfill data across all historical bars correctly.
+// CRITICAL: request.security() calls are UNCONDITIONAL (must run every bar for backfilling)
 [htfIntTop, htfIntBottom, htfIntTime, htfIntBias] = request.security(syminfo.tickerid, htfTimeframeInput, f_mtfOrderBlocks(internalLengthValue, orderBlockFilterInput, orderBlockMitigationInput), lookahead = barmerge.lookahead_off)
 [htfSwTop, htfSwBottom, htfSwTime, htfSwBias]     = request.security(syminfo.tickerid, htfTimeframeInput, f_mtfOrderBlocks(swingsLengthValue, orderBlockFilterInput, orderBlockMitigationInput), lookahead = barmerge.lookahead_off)
 [ltfIntTop, ltfIntBottom, ltfIntTime, ltfIntBias] = request.security(syminfo.tickerid, ltfTimeframeInput, f_mtfOrderBlocks(internalLengthValue, orderBlockFilterInput, orderBlockMitigationInput), lookahead = barmerge.lookahead_off)
 [ltfSwTop, ltfSwBottom, ltfSwTime, ltfSwBias]     = request.security(syminfo.tickerid, ltfTimeframeInput, f_mtfOrderBlocks(swingsLengthValue, orderBlockFilterInput, orderBlockMitigationInput), lookahead = barmerge.lookahead_off)
 
-// Draw HTF Order Blocks when enabled (drawing logic is conditional, data fetching is not)
+// Draw HTF Order Blocks when enabled
 if showHtfObInput and htfShowInternalInput
     f_drawMtfOrderBlocks(htfIntTop, htfIntBottom, htfIntTime, htfIntBias, htfInternalBoxes, htfInternalBullColor, htfInternalBearColor, htfInternalSizeInput)
 
